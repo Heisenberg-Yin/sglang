@@ -31,33 +31,27 @@ inline constexpr uint32_t kBlockSize = 128;
 inline constexpr uint32_t kVec = 8;
 inline constexpr uint32_t kPairs = kVec / 2;
 inline constexpr uint32_t kMaxWorld = 8;
-inline constexpr uint32_t kFlagPhases = 3;  // 0, 1: tile phases; 2: cross-call exit barrier
+inline constexpr uint32_t kFlagPhases = 2;
+inline constexpr uint32_t kMaxRpt = 64;
+
+struct alignas(16) PeerSignal {
+  uint64_t nz_mask;
+  uint64_t sig;
+};
 
 using Pairs = AlignedVector<bf16x2_t, kPairs>;
 
 namespace ptx {
 
-// Predicated 16-byte global load with L1/L2 evict-first cache policy so streaming gemm2_out
-// gathers do not evict peer symmetric workspace rows from L2.
-SGL_DEVICE void ld_global_or_zero_ef(void* dst, const void* ptr, bool valid) {
+// Stream routed rows with evict-first priority to keep peer workspace rows in L2.
+SGL_DEVICE void ld_global_ef(void* dst, const void* ptr) {
   auto* r = static_cast<uint32_t*>(dst);
-  const uint32_t pred = static_cast<uint32_t>(valid);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm volatile(
-      "{\n\t.reg .pred p;\n\t.reg .b64 pol;\n\tsetp.ne.b32 p, %5, 0;\n\t"
+      "{\n\t.reg .b64 pol;\n\t"
       "createpolicy.fractional.L2::evict_first.b64 pol, 1.0;\n\t"
-      "mov.b32 %0, 0;\n\tmov.b32 %1, 0;\n\tmov.b32 %2, 0;\n\tmov.b32 %3, 0;\n\t"
-      "@p ld.global.L1::evict_first.L2::cache_hint.v4.u32 {%0, %1, %2, %3}, [%4], pol;\n\t}"
+      "ld.global.L1::evict_first.L2::cache_hint.v4.u32 {%0, %1, %2, %3}, [%4], pol;\n\t}"
       : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
-      : "l"(ptr), "r"(pred));
-#else
-  asm volatile(
-      "{\n\t.reg .pred p;\n\tsetp.ne.b32 p, %5, 0;\n\t"
-      "mov.b32 %0, 0;\n\tmov.b32 %1, 0;\n\tmov.b32 %2, 0;\n\tmov.b32 %3, 0;\n\t"
-      "@p ld.global.v4.u32 {%0, %1, %2, %3}, [%4];\n\t}"
-      : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
-      : "l"(ptr), "r"(pred));
-#endif
+      : "l"(ptr));
 }
 
 SGL_DEVICE void st_peer_16B(const void* src, void* dst) {
@@ -88,17 +82,28 @@ SGL_DEVICE uint64_t ld_acquire_sys_u64(const uint64_t* src) {
   return val;
 }
 
+SGL_DEVICE void st_relaxed_sys_u64(uint64_t* dst, uint64_t val) {
+  asm volatile("st.relaxed.sys.global.u64 [%0], %1;" ::"l"(dst), "l"(val) : "memory");
+}
+
+SGL_DEVICE uint64_t ld_relaxed_sys_u64(const uint64_t* src) {
+  uint64_t val;
+  asm volatile("ld.relaxed.sys.global.u64 %0, [%1];" : "=l"(val) : "l"(src) : "memory");
+  return val;
+}
+
 }  // namespace ptx
 
 struct Params {
   const bf16_t* __restrict__ gemm2_out;
   const int32_t* __restrict__ permuted_idx;
   const void* __restrict__ expert_weights;
-  const bf16_t* __restrict__ shared;
+  const bf16_t* __restrict__ shared;  // kHasShared: full partials. Otherwise: optional local epilogue.
   bf16_t* __restrict__ out;
   uint8_t* peer_ws[kMaxWorld];
-  uint64_t* peer_flags[kMaxWorld];
-  uint64_t* cta_epochs;
+  PeerSignal* peer_flags[kMaxWorld];
+  uint32_t* epoch_state;  // Rank-local [round, completed CTAs].
+  size_t phase_ws_bytes;
   int64_t out_stride;
   int64_t shared_stride;
   uint64_t gemm2_stride;
@@ -109,87 +114,84 @@ struct Params {
   uint32_t rows_per_tile;
   uint32_t rank;
   uint32_t flag_stride;
-  uint32_t ws_ctas;
   bool round_routed;
 };
 
-template <typename TW, uint32_t K, bool kHasShared>
+template <typename TW, uint32_t K>
 struct Route {
   using wbits_t = std::conditional_t<sizeof(TW) == 2, uint16_t, uint32_t>;
-  static constexpr uint32_t kNegZero = sizeof(TW) == 2 ? 0x8000u : 0x80000000u;
 
   int32_t row;
   uint32_t weight;
-  Pairs shared;
 
-  SGL_DEVICE void load(const Params& p, uint32_t token, uint32_t chunk, uint32_t lane_id) {
+  SGL_DEVICE void load(const Params& p, uint32_t token, uint32_t lane_id) {
     row = -1;
     weight = 0;
     if (lane_id < K) {
       row = p.permuted_idx[static_cast<size_t>(token) * K + lane_id];
       weight = static_cast<const wbits_t*>(p.expert_weights)[static_cast<size_t>(token) * K + lane_id];
-      if (row == -1) weight = kNegZero;
-    }
-    if constexpr (kHasShared) {
-      shared.load(p.shared + static_cast<int64_t>(token) * p.shared_stride, chunk);
     }
   }
 };
 
-template <typename TW, uint32_t K, bool kHasShared>
-SGL_DEVICE Pairs finalize_with_prefetch(
-    const Params& p,
-    const Route<TW, K, kHasShared>& cur,
-    Route<TW, K, kHasShared>& nxt,
-    bool has_nxt,
-    uint32_t nxt_token,
-    uint32_t safe_chunk,
-    uint32_t col,
-    uint32_t lane_id) {
-  Pairs in[K];
-#pragma unroll
-  for (uint32_t k = 0; k < K; ++k) {
+// Issue the next load before consuming the current one, preserving left-to-right order.
+template <typename Load, typename Consume>
+SGL_DEVICE void pipeline(uint32_t mask, Load load, Consume consume) {
+  if (!mask) return;
+  auto current = load(__ffs(mask) - 1u);
+  for (mask &= mask - 1u; mask; mask &= mask - 1u) {
+    auto next = load(__ffs(mask) - 1u);
+    consume(current);
+    current = next;
+  }
+  consume(current);
+}
+
+template <bool kHasShared, typename TW, uint32_t K>
+SGL_DEVICE Pairs finalize(const Params& p, const Route<TW, K>& cur, uint32_t mask, uint32_t token, uint32_t chunk) {
+  Pairs shared;
+  if constexpr (kHasShared) shared.load(p.shared + static_cast<int64_t>(token) * p.shared_stride, chunk);
+  const uint32_t col = chunk * kVec;
+  fp32x2_t acc[kPairs]{};
+  struct Expert {
+    Pairs values;
+    uint32_t weight;
+  };
+  auto load = [&](uint32_t k) {
     const int32_t row = __shfl_sync(0xffffffffu, cur.row, k);
-    const auto* src = p.gemm2_out + static_cast<size_t>(max(row, 0)) * p.gemm2_stride + col;
-    ptx::ld_global_or_zero_ef(&in[k], src, row != -1);
-  }
-  asm volatile("" ::: "memory");
-  if (has_nxt) {
-    nxt.load(p, nxt_token, safe_chunk, lane_id);
-  }
-  fp32x2_t acc[kPairs];
-#pragma unroll
-  for (uint32_t e = 0; e < kPairs; ++e) {
-    acc[e] = {0.0f, 0.0f};
-  }
-#pragma unroll
-  for (uint32_t k = 0; k < K; ++k) {
-    const uint32_t w_bits = __shfl_sync(0xffffffffu, cur.weight, k);
+    Expert expert;
+    ptx::ld_global_ef(&expert.values, p.gemm2_out + static_cast<size_t>(row) * p.gemm2_stride + col);
+    expert.weight = __shfl_sync(0xffffffffu, cur.weight, k);
+    return expert;
+  };
+  pipeline(mask, load, [&](const Expert& expert) {
+    const auto& in = expert.values;
+    const uint32_t w_bits = expert.weight;
     if constexpr (std::is_same_v<TW, bf16_t>) {
       const auto w = __ushort_as_bfloat16(static_cast<uint16_t>(w_bits));
 #pragma unroll
       for (uint32_t e = 0; e < kPairs; ++e) {
-        acc[e].x = math::fma_f32_bf16(in[k][e].x, w, acc[e].x);
-        acc[e].y = math::fma_f32_bf16(in[k][e].y, w, acc[e].y);
+        acc[e].x = math::fma_f32_bf16(in[e].x, w, acc[e].x);
+        acc[e].y = math::fma_f32_bf16(in[e].y, w, acc[e].y);
       }
     } else {
       const auto w = __uint_as_float(w_bits);
 #pragma unroll
       for (uint32_t e = 0; e < kPairs; ++e) {
-        acc[e] = math::fma_f32x2({w, w}, cast<fp32x2_t>(in[k][e]), acc[e]);
+        acc[e] = math::fma_f32x2({w, w}, cast<fp32x2_t>(in[e]), acc[e]);
       }
     }
-  }
+  });
   Pairs out;
 #pragma unroll
   for (uint32_t e = 0; e < kPairs; ++e) {
     if constexpr (kHasShared) {
       // Native TRT-LLM finalize materializes BF16 before the separate shared add.
       if (p.round_routed) {
-        out[e] = __hadd2(cast<bf16x2_t>(acc[e]), cur.shared[e]);
+        out[e] = __hadd2(cast<bf16x2_t>(acc[e]), shared[e]);
         continue;
       }
-      const auto sh = cast<fp32x2_t>(cur.shared[e]);
+      const auto sh = cast<fp32x2_t>(shared[e]);
       acc[e].x += sh.x;
       acc[e].y += sh.y;
     }
@@ -199,9 +201,11 @@ SGL_DEVICE Pairs finalize_with_prefetch(
 }
 
 template <typename TW, uint32_t K, uint32_t kWorld, bool kHasShared>
-__global__ __launch_bounds__(kBlockSize, 4) void finalize_cp_rs_kernel(const __grid_constant__ Params p) {
+__global__ __launch_bounds__(kBlockSize, 8) void finalize_cp_rs_v2_kernel(const __grid_constant__ Params p) {
   static_assert(K >= 1 && K <= 32);
-  static_assert(kWorld >= 2 && kWorld <= kMaxWorld);
+  static_assert(kWorld == 2 || kWorld == 4 || kWorld == 8);
+  __shared__ uint64_t send_masks[kWorld];
+  __shared__ uint64_t recv_masks[kWorld];
 
   const uint32_t cta_id = blockIdx.x;
   const uint32_t col_blk = cta_id % p.col_blocks;
@@ -209,123 +213,123 @@ __global__ __launch_bounds__(kBlockSize, 4) void finalize_cp_rs_kernel(const __g
   const uint32_t lane_id = threadIdx.x & 31u;
   const uint32_t chunk = col_blk * kBlockSize + threadIdx.x;
   const uint32_t safe_chunk = min(chunk, p.num_chunks - 1u);
-  const uint32_t col = safe_chunk * kVec;
   const bool active_col = chunk < p.num_chunks;
 
   const uint32_t rpt = p.rows_per_tile;
   const uint32_t tile_stride = p.row_blocks * rpt;
   const uint32_t num_tiles = (p.local_tokens + tile_stride - 1u) / tile_stride;
   const uint32_t my_rank = p.rank;
-  const uint64_t my_epoch = p.cta_epochs[cta_id];
+  const uint32_t base_round = __nv_atomic_load_n(p.epoch_state, __NV_ATOMIC_RELAXED, __NV_THREAD_SCOPE_DEVICE);
 
   auto peer_slot = [](uint32_t src, uint32_t dst) -> uint32_t { return src < dst ? src : (src - 1u); };
 
   const size_t cta_slot_bytes = size_t{rpt} * kBlockSize * sizeof(Pairs);
-  const size_t rank_slot_bytes = size_t{p.ws_ctas} * cta_slot_bytes;
-  const size_t phase_slot_bytes = size_t{kWorld - 1u} * rank_slot_bytes;
-
-  const size_t rank_flag_stride = size_t{p.flag_stride};
-  const size_t phase_flag_stride = size_t{kWorld} * rank_flag_stride;
-
-  uint8_t* const local_ws = p.peer_ws[my_rank];
-  uint64_t* const local_flags = p.peer_flags[my_rank];
-
-  const uint32_t total_items = kWorld * rpt;
-
+  const size_t rank_slot_bytes = size_t{gridDim.x} * cta_slot_bytes;
   for (uint32_t tile = 0; tile < num_tiles; ++tile) {
-    const uint32_t phase = tile & 1u;
-    const uint64_t sig = my_epoch + static_cast<uint64_t>(tile) + 1ull;
+    // Fixed halves remain disjoint even when the next launch changes the grid or rpt.
+    const uint32_t round = base_round + tile;
+    const uint32_t phase = round & 1u;
+    const uint64_t sig = uint64_t{round} + 1u;
     const uint32_t r_start = tile * tile_stride + row_blk * rpt;
-    const size_t phase_base = phase * phase_slot_bytes + cta_id * cta_slot_bytes;
-
-    auto item_token = [&](uint32_t idx, uint32_t& dst_out, uint32_t& j_out) -> int64_t {
-      const uint32_t step = idx / rpt;
-      const uint32_t j = idx - step * rpt;
-      dst_out = (my_rank + step) % kWorld;
-      j_out = j;
-      const uint32_t u = r_start + j;
-      return (u < p.local_tokens) ? static_cast<int64_t>(dst_out * p.local_tokens + u) : -1;
+    const uint32_t rows = r_start < p.local_tokens ? min(rpt, p.local_tokens - r_start) : 0u;
+    const size_t phase_base = phase * p.phase_ws_bytes + cta_id * cta_slot_bytes;
+    auto signal = [&](uint32_t src, uint32_t dst) {
+      return p.peer_flags[dst] + (phase * kWorld + src) * p.flag_stride + cta_id;
     };
-
-    uint32_t cur_dst = 0, cur_j = 0;
-    int64_t cur_tok = item_token(0, cur_dst, cur_j);
-    Route<TW, K, kHasShared> cur_rt;
-    if (cur_tok >= 0) cur_rt.load(p, static_cast<uint32_t>(cur_tok), safe_chunk, lane_id);
-
-    for (uint32_t idx = 0; idx < total_items; ++idx) {
-      uint32_t nxt_dst = 0, nxt_j = 0;
-      int64_t nxt_tok = (idx + 1u < total_items) ? item_token(idx + 1u, nxt_dst, nxt_j) : -1;
-      Route<TW, K, kHasShared> nxt_rt;
-      if (cur_tok >= 0) {
-        Pairs val = finalize_with_prefetch<TW, K, kHasShared>(
-            p, cur_rt, nxt_rt, nxt_tok >= 0, static_cast<uint32_t>(max(nxt_tok, int64_t{0})), safe_chunk, col, lane_id);
-        if (active_col) {
-          if (cur_dst == my_rank) {
-            const uint32_t u = r_start + cur_j;
-            val.store(p.out + static_cast<int64_t>(u) * p.out_stride, chunk);
-          } else {
-            const uint32_t slot = peer_slot(my_rank, cur_dst);
-            ptx::st_peer_16B(
-                &val,
-                p.peer_ws[cur_dst] + phase_base + slot * rank_slot_bytes +
-                    (size_t{cur_j} * kBlockSize + threadIdx.x) * sizeof(Pairs));
-          }
+    auto slot = [&](uint32_t src, uint32_t dst, uint32_t j) {
+      return p.peer_ws[dst] + phase_base + peer_slot(src, dst) * rank_slot_bytes +
+             (size_t{j} * kBlockSize + threadIdx.x) * sizeof(Pairs);
+    };
+    auto push = [&](uint32_t dst, auto store) {
+      uint64_t nz_mask = 0;
+      const uint32_t token = dst * p.local_tokens + r_start;
+      Route<TW, K> cur;
+      if (rows) cur.load(p, token, lane_id);
+      for (uint32_t j = 0; j < rows; ++j) {
+        Route<TW, K> next;
+        if (j + 1u < rows) next.load(p, token + j + 1u, lane_id);
+        // All warps see the same routes, including the partial column block.
+        const uint32_t emask = __ballot_sync(0xffffffffu, cur.row != -1);
+        if (kHasShared || emask) {
+          nz_mask |= uint64_t{1} << j;
+          const Pairs value = finalize<kHasShared>(p, cur, emask, token + j, safe_chunk);
+          if (active_col) store(j, value);
         }
-      } else if (nxt_tok >= 0) {
-        nxt_rt.load(p, static_cast<uint32_t>(nxt_tok), safe_chunk, lane_id);
+        if (j + 1u < rows) cur = next;
       }
-      cur_dst = nxt_dst;
-      cur_j = nxt_j;
-      cur_tok = nxt_tok;
-      cur_rt = nxt_rt;
-    }
-
-    __syncthreads();
-    if (threadIdx.x < kWorld && threadIdx.x != my_rank) {
-      const uint32_t dst = threadIdx.x;
-      ptx::st_release_sys_u64(p.peer_flags[dst] + phase * phase_flag_stride + my_rank * rank_flag_stride + cta_id, sig);
-    }
-
-    if (threadIdx.x < kWorld && threadIdx.x != my_rank) {
-      const uint32_t src = threadIdx.x;
-      const uint64_t* fptr = local_flags + phase * phase_flag_stride + src * rank_flag_stride + cta_id;
-      while (ptx::ld_acquire_sys_u64(fptr) < sig) {
-      }
+      return kHasShared ? ~uint64_t{0} : nz_mask;
+    };
+    for (uint32_t step = 1; step < kWorld; ++step) {
+      const uint32_t dst = (my_rank + step) % kWorld;
+      const uint64_t mask =
+          push(dst, [&](uint32_t j, const Pairs& value) { ptx::st_peer_16B(&value, slot(my_rank, dst, j)); });
+      if (threadIdx.x == 0) send_masks[dst] = mask;
     }
     __syncthreads();
+    const uint32_t peer = threadIdx.x;
+    if (peer < kWorld && peer != my_rank) {
+      auto* f = signal(my_rank, peer);
+      ptx::st_relaxed_sys_u64(&f->nz_mask, send_masks[peer]);
+      ptx::st_release_sys_u64(&f->sig, sig);
+    }
 
-    // Parallel-load reduce in deterministic canonical rank order (0..kWorld-1).
-    for (uint32_t j = 0; j < rpt; ++j) {
-      const uint32_t u = r_start + j;
-      if (u < p.local_tokens && active_col) {
-        Pairs local_v;
-        local_v.load(p.out + static_cast<int64_t>(u) * p.out_stride, chunk);
-        Pairs peers[kWorld - 1u];
-#pragma unroll
-        for (uint32_t slot = 0; slot < kWorld - 1u; ++slot) {
-          ptx::ld_peer_16B(
-              &peers[slot],
-              local_ws + phase_base + slot * rank_slot_bytes + (size_t{j} * kBlockSize + threadIdx.x) * sizeof(Pairs));
-        }
-        fp32x2_t acc[kPairs];
-#pragma unroll
-        for (uint32_t e = 0; e < kPairs; ++e) {
-          acc[e] = {0.0f, 0.0f};
-        }
+    // Overlap local finalize with the remote stores.
+    const uint64_t local_mask = push(my_rank, [&](uint32_t j, const Pairs& value) {
+      value.store(p.out + static_cast<int64_t>(r_start + j) * p.out_stride, chunk);
+    });
+    if (peer < kWorld && peer != my_rank) {
+      auto* f = signal(peer, my_rank);
+      while (ptx::ld_acquire_sys_u64(&f->sig) != sig) {
+      }
+      recv_masks[peer] = ptx::ld_relaxed_sys_u64(&f->nz_mask);
+      // A CTA may be absent for an entire counter wrap. Zero is never a live signal.
+      ptx::st_relaxed_sys_u64(&f->sig, 0);
+    }
+    __syncthreads();
+
+    if (active_col) {
+      for (uint32_t j = 0; j < rows; ++j) {
+        const uint32_t u = r_start + j;
+        uint32_t active_ranks = 0;
 #pragma unroll
         for (uint32_t src = 0; src < kWorld; ++src) {
-          const Pairs& v = (src == my_rank) ? local_v : peers[peer_slot(src, my_rank)];
+          const uint64_t mask = src == my_rank ? local_mask : recv_masks[src];
+          if ((mask >> j) & 1u) active_ranks |= 1u << src;
+        }
+        // Starting at +0, omitted +0 partials leave the canonical FP32 sum unchanged.
+        fp32x2_t acc[kPairs]{};
+        auto load = [&](uint32_t src) {
+          Pairs v;
+          if (src == my_rank) {
+            v.load(p.out + static_cast<int64_t>(u) * p.out_stride, chunk);
+          } else {
+            ptx::ld_peer_16B(&v, slot(src, my_rank, j));
+          }
+          return v;
+        };
+        pipeline(active_ranks, load, [&](const Pairs& v) {
 #pragma unroll
           for (uint32_t e = 0; e < kPairs; ++e) {
             const auto vf = cast<fp32x2_t>(v[e]);
             acc[e].x += vf.x;
             acc[e].y += vf.y;
           }
-        }
+        });
         Pairs out_v;
 #pragma unroll
         for (uint32_t e = 0; e < kPairs; ++e) {
           out_v[e] = cast<bf16x2_t>(acc[e]);
+        }
+        if constexpr (!kHasShared) {
+          // Replicated shared MLP, evaluated on the destination's rows only.
+          if (p.shared != nullptr) {
+            Pairs shared;
+            shared.load(p.shared + static_cast<int64_t>(u) * p.shared_stride, chunk);
+#pragma unroll
+            for (uint32_t e = 0; e < kPairs; ++e) {
+              out_v[e] = __hadd2(out_v[e], shared[e]);
+            }
+          }
         }
         out_v.store(p.out + static_cast<int64_t>(u) * p.out_stride, chunk);
       }
@@ -333,22 +337,11 @@ __global__ __launch_bounds__(kBlockSize, 4) void finalize_cp_rs_kernel(const __g
     __syncthreads();
   }
 
-  // Per-CTA exit barrier (phase slot 2) ensures every peer has finished reading workspace
-  // before any subsequent invocation (with any T / rows_per_tile / num_ctas) can reuse it.
-  const uint64_t end_sig = my_epoch + static_cast<uint64_t>(num_tiles) + 1ull;
-  if (threadIdx.x < kWorld && threadIdx.x != my_rank) {
-    const uint32_t dst = threadIdx.x;
-    ptx::st_release_sys_u64(p.peer_flags[dst] + 2u * phase_flag_stride + my_rank * rank_flag_stride + cta_id, end_sig);
-  }
-  if (threadIdx.x < kWorld && threadIdx.x != my_rank) {
-    const uint32_t src = threadIdx.x;
-    const uint64_t* fptr = local_flags + 2u * phase_flag_stride + src * rank_flag_stride + cta_id;
-    while (ptx::ld_acquire_sys_u64(fptr) < end_sig) {
-    }
-  }
-  __syncthreads();
-  if (threadIdx.x == 0) {
-    p.cta_epochs[cta_id] = end_sig;
+  // All CTAs have read the round before the last arrival. Only the next
+  // stream-ordered launch consumes the new state, so no publication fence.
+  if (threadIdx.x == 0 && atomicAdd(&p.epoch_state[1], 1u) + 1u == gridDim.x) {
+    __nv_atomic_store_n(p.epoch_state + 1, 0u, __NV_ATOMIC_RELAXED, __NV_THREAD_SCOPE_DEVICE);
+    __nv_atomic_store_n(p.epoch_state, base_round + num_tiles, __NV_ATOMIC_RELAXED, __NV_THREAD_SCOPE_DEVICE);
   }
 }
 
@@ -364,7 +357,7 @@ struct MoeFinalizeCpReduceScatterKernel {
       const tvm::ffi::Optional<tvm::ffi::TensorView> shared,
       const tvm::ffi::TensorView peer_ws_ptrs,
       const tvm::ffi::TensorView peer_flag_ptrs,
-      const tvm::ffi::TensorView cta_epochs,
+      const tvm::ffi::TensorView epoch_state,
       int64_t rank,
       int64_t ws_bytes,
       int64_t flag_stride,
@@ -448,19 +441,20 @@ struct MoeFinalizeCpReduceScatterKernel {
 
     const bf16_t* shared_ptr = nullptr;
     int64_t shared_stride = 0;
-    if constexpr (kHasShared) {
-      RuntimeCheck(shared.has_value(), "shared tensor required when kHasShared=true");
+    RuntimeCheck(!kHasShared || shared.has_value(), "missing full shared output");
+    if (shared.has_value()) {
+      const int64_t shared_rows = kHasShared ? total_tokens : local_tokens;
       const auto& sh = shared.value();
       const auto sh_begin = reinterpret_cast<uintptr_t>(sh.data_ptr());
       const size_t sh_bytes = (sh.dim() == 2 && sh.stride(0) >= hidden_size)
-                                  ? span_bytes(total_tokens, sh.stride(0), hidden_size, sizeof(bf16_t))
+                                  ? span_bytes(shared_rows, sh.stride(0), hidden_size, sizeof(bf16_t))
                                   : 0;
       RuntimeCheck(
-          sh.dim() == 2 && sh.size(0) >= total_tokens && sh.size(1) == hidden_size && sh.stride(1) == 1 &&
+          sh.dim() == 2 && sh.size(0) >= shared_rows && sh.size(1) == hidden_size && sh.stride(1) == 1 &&
               sh.stride(0) >= hidden_size && (sh.stride(0) % d::kVec) == 0 && sh_begin % 16 == 0 &&
               sh.dtype().code == kDLBfloat && sh.dtype().bits == 16 && sh.device().device_type == kDLGPU &&
               sh.device().device_id == dev.device_id && ranges_disjoint(out_begin, out_bytes, sh_begin, sh_bytes),
-          "shared must be [>=T, H] bf16 16B-aligned non-overlapping tensor on same GPU");
+          "shared must cover the selected rows with aligned non-overlapping bf16 storage on the same GPU");
       shared_ptr = static_cast<const bf16_t*>(sh.data_ptr());
       shared_stride = sh.stride(0);
     }
@@ -475,23 +469,22 @@ struct MoeFinalizeCpReduceScatterKernel {
             peer_flag_ptrs.dtype().code == kDLInt && peer_flag_ptrs.dtype().bits == 64 &&
             peer_flag_ptrs.device().device_type == kDLCPU,
         "peer_flag_ptrs must be contiguous CPU int64[kWorld]");
-    RuntimeCheck(
-        flag_stride > 0 && cta_epochs.dim() == 1 && cta_epochs.size(0) >= flag_stride && cta_epochs.is_contiguous() &&
-            cta_epochs.dtype().code == kDLInt && cta_epochs.dtype().bits == 64 &&
-            cta_epochs.device().device_type == kDLGPU && cta_epochs.device().device_id == dev.device_id,
-        "cta_epochs must be contiguous int64[>=flag_stride] on same GPU");
+    TensorMatcher({2})  //
+        .with_dtype<int32_t>()
+        .with_device(device_sym)
+        .verify(epoch_state);
 
     const uint32_t num_chunks = static_cast<uint32_t>(hidden_size / d::kVec);
     const uint32_t col_blocks = (num_chunks + d::kBlockSize - 1u) / d::kBlockSize;
 
-    auto kernel = d::finalize_cp_rs_kernel<TW, K, kWorld, kHasShared>;
+    auto kernel = d::finalize_cp_rs_v2_kernel<TW, K, kWorld, kHasShared>;
     int max_blocks_per_sm = 0;
     int num_sms = 0;
     RuntimeDeviceCheck(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks_per_sm, kernel, d::kBlockSize, 0));
     RuntimeDeviceCheck(cudaDeviceGetAttribute(&num_sms, cudaDevAttrMultiProcessorCount, dev.device_id));
     const uint32_t max_resident = static_cast<uint32_t>(max_blocks_per_sm * num_sms);
     RuntimeCheck(
-        max_resident >= static_cast<uint32_t>(flag_stride),
+        flag_stride > 0 && flag_stride <= max_resident,
         "Device resident CTA capacity (",
         max_resident,
         ") below negotiated flag_stride (",
@@ -501,18 +494,20 @@ struct MoeFinalizeCpReduceScatterKernel {
     const uint32_t max_rb = max_ctas / col_blocks;
     RuntimeCheck(max_rb >= 1u, "Insufficient resident CTA capacity for col_blocks=", col_blocks);
 
-    uint32_t rb = std::min(max_rb, static_cast<uint32_t>(local_tokens));
-    if (rb >= 96u) rb = 96u;
-    const uint32_t num_ctas = col_blocks * rb;
-    const uint32_t rows_needed_for_1_tile = (static_cast<uint32_t>(local_tokens) + rb - 1u) / rb;
-    const size_t bytes_per_row_1phase = size_t{kWorld - 1u} * num_ctas * d::kBlockSize * sizeof(d::Pairs);
     RuntimeCheck(ws_bytes > 0, "ws_bytes must be positive");
-    uint32_t rpt = rows_needed_for_1_tile;
-    if (size_t{rpt} * bytes_per_row_1phase > static_cast<size_t>(ws_bytes)) {
-      const size_t max_rpt_2phase = static_cast<size_t>(ws_bytes) / (2u * bytes_per_row_1phase);
-      RuntimeCheck(max_rpt_2phase >= 1u, "Symmetric workspace too small for 2-phase tiling");
-      rpt = static_cast<uint32_t>(std::min<size_t>(rows_needed_for_1_tile, max_rpt_2phase));
+    const size_t phase_ws_bytes = (static_cast<size_t>(ws_bytes) / d::kFlagPhases) & ~size_t{255};
+    const size_t row_bytes = size_t{kWorld - 1u} * col_blocks * d::kBlockSize * sizeof(d::Pairs);
+    const size_t phase_cap = phase_ws_bytes / row_bytes;
+    RuntimeCheck(phase_cap > 0, "Symmetric workspace too small for two phases");
+    const uint32_t rows = static_cast<uint32_t>(local_tokens);
+    // Trim unused blocks first: rounding up to max_rb * rpt may miss a single-tile fit.
+    uint32_t rpt = std::min(d::kMaxRpt, (rows + max_rb - 1u) / max_rb);
+    uint32_t rb = std::min(max_rb, (rows + rpt - 1u) / rpt);
+    if (size_t{rb} * rpt > phase_cap) {
+      rb = static_cast<uint32_t>(std::min<size_t>(max_rb, phase_cap));
+      rpt = static_cast<uint32_t>(std::min<size_t>(d::kMaxRpt, phase_cap / rb));
     }
+    const uint32_t num_ctas = col_blocks * rb;
 
     d::Params p{};
     p.gemm2_out = static_cast<const bf16_t*>(gemm2_out.data_ptr());
@@ -525,20 +520,21 @@ struct MoeFinalizeCpReduceScatterKernel {
     for (uint32_t r = 0; r < kWorld; ++r) {
       RuntimeCheck(ws_ptrs[r] != 0 && fl_ptrs[r] != 0, "Null symmetric peer pointer for rank ", r);
       p.peer_ws[r] = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(ws_ptrs[r]));
-      p.peer_flags[r] = reinterpret_cast<uint64_t*>(static_cast<uintptr_t>(fl_ptrs[r]));
+      p.peer_flags[r] = reinterpret_cast<d::PeerSignal*>(static_cast<uintptr_t>(fl_ptrs[r]));
     }
-    const auto epochs_begin = reinterpret_cast<uintptr_t>(cta_epochs.data_ptr());
-    const size_t epochs_bytes = static_cast<size_t>(flag_stride) * sizeof(uint64_t);
+    const auto epochs_begin = reinterpret_cast<uintptr_t>(epoch_state.data_ptr());
+    const size_t epochs_bytes = 2 * sizeof(uint32_t);
     const auto local_ws_begin = reinterpret_cast<uintptr_t>(p.peer_ws[rank]);
     const auto local_fl_begin = reinterpret_cast<uintptr_t>(p.peer_flags[rank]);
     const size_t local_fl_bytes =
-        static_cast<size_t>(d::kFlagPhases) * kWorld * static_cast<size_t>(flag_stride) * sizeof(uint64_t);
+        static_cast<size_t>(d::kFlagPhases) * kWorld * static_cast<size_t>(flag_stride) * sizeof(d::PeerSignal);
     RuntimeCheck(
         ranges_disjoint(out_begin, out_bytes, epochs_begin, epochs_bytes) &&
             ranges_disjoint(out_begin, out_bytes, local_ws_begin, static_cast<size_t>(ws_bytes)) &&
             ranges_disjoint(out_begin, out_bytes, local_fl_begin, local_fl_bytes),
         "out must not overlap workspace-owned buffers");
-    p.cta_epochs = static_cast<uint64_t*>(cta_epochs.data_ptr());
+    p.epoch_state = static_cast<uint32_t*>(epoch_state.data_ptr());
+    p.phase_ws_bytes = phase_ws_bytes;
     p.out_stride = out.stride(0);
     p.shared_stride = shared_stride;
     p.gemm2_stride = static_cast<uint64_t>(gemm2_out.stride(0));
@@ -549,7 +545,6 @@ struct MoeFinalizeCpReduceScatterKernel {
     p.rows_per_tile = rpt;
     p.rank = static_cast<uint32_t>(rank);
     p.flag_stride = static_cast<uint32_t>(flag_stride);
-    p.ws_ctas = num_ctas;
     p.round_routed = round_routed;
 
     LaunchKernel(num_ctas, d::kBlockSize, dev)(kernel, p);

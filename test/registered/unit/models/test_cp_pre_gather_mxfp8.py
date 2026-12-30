@@ -629,6 +629,40 @@ def test_loop_gather_records_global_physical_routes(monkeypatch, cp, rows):
     )
 
 
+@pytest.mark.parametrize("fused", [False, True])
+def test_loop_local_shared_has_one_owner(fused):
+    from sglang.srt.models.glm5_next import Glm5NextDecoderLayer
+
+    operand = deepseek_v2.CpMxfp8MoEInput(
+        torch.empty(1024, 256, dtype=torch.float8_e4m3fn),
+        torch.empty(1024, 8, dtype=torch.uint8),
+        Mock(),
+        torch.ones(128, 256, dtype=torch.bfloat16),
+    )
+    layer, ffn, batch = Mock(), Mock(), Mock()
+    target = ffn.prepare_cp_finalize_scatter.return_value
+    target.output = torch.full_like(operand.local_shared, 3)
+    partials = torch.empty(1024, 256, dtype=torch.bfloat16)
+    target.finalize.return_value = target.output if fused else partials
+    Glm5NextDecoderLayer._forward_cp_moe(layer, operand, batch, None, ffn)
+    deferred = layer.mlp.experts.forward_deferred_finalize
+    deferred.assert_called_once_with(
+        operand.routed, operand.topk, input_scale=operand.scale
+    )
+    target.finalize.assert_called_once_with(
+        deferred.return_value, None, local_shared=operand.local_shared
+    )
+    if fused:
+        ffn.finish.assert_called_once_with(target.output)
+        ffn.finish_with_shared.assert_not_called()
+        assert torch.all(target.output == 3)
+    else:
+        ffn.finish_with_shared.assert_called_once_with(
+            partials, operand.local_shared, batch
+        )
+        ffn.finish.assert_not_called()
+
+
 @pytest.mark.parametrize(
     "cp,local_rows", [(8, None), (4, 16), (8, 32), (8, 64), (4, 192)]
 )

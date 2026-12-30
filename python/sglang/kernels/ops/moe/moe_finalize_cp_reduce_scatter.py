@@ -17,9 +17,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _SUPPORTED_WORLD_SIZES = (2, 4, 8)
-_FLAG_PHASES = 3
-_DEFAULT_FLAG_STRIDE = 592
-# 352 MiB holds 1-tile single-barrier CP ReduceScatter for T <= 32768, H = 6144, W = 8 (338.6 MiB).
+_FLAG_PHASES = 2
+# Each fixed half holds a 16K CP8 tile at H=6144.
 _DEFAULT_WS_BYTES = 352 * 1024 * 1024
 _COMPACT_WS_BYTES = 176 * 1024 * 1024
 _MIN_FREE_HBM_FOR_DEFAULT_WS = 2 * 1024 * 1024 * 1024
@@ -32,7 +31,7 @@ class _CpFinalizeWorkspace(NamedTuple):
     fl_buf: torch.Tensor
     fl_hdl: Any
     peer_flag_ptrs: torch.Tensor
-    cta_epochs: torch.Tensor
+    epoch_state: torch.Tensor
     ws_bytes: int
     flag_stride: int
     world_size: int
@@ -86,6 +85,7 @@ def get_or_create_cp_finalize_workspace(
     device: torch.device,
     *,
     allow_init: bool = True,
+    reserve_for_pp: bool = False,
 ) -> Optional[_CpFinalizeWorkspace]:
     """Return a collectively-verified symmetric workspace for ``group`` on ``device``.
 
@@ -119,9 +119,11 @@ def get_or_create_cp_finalize_workspace(
     vote_t = torch.zeros(1, dtype=torch.int64, device=device)
     try:
         free_bytes = int(torch.cuda.mem_get_info(device)[0])
-        local_flag_stride = min(
-            _DEFAULT_FLAG_STRIDE,
-            int(torch.cuda.get_device_properties(device).multi_processor_count) * 4,
+        # Leave half the launch capacity for SendRecv under pipeline parallelism.
+        blocks_per_sm = 4 if reserve_for_pp else 8
+        local_flag_stride = (
+            torch.cuda.get_device_properties(device).multi_processor_count
+            * blocks_per_sm
         )
     except Exception:
         free_bytes = 0
@@ -143,14 +145,14 @@ def get_or_create_cp_finalize_workspace(
         _WORKSPACES[key] = None
         return None
 
-    flag_u64 = _FLAG_PHASES * world_size * flag_stride
+    flag_u64 = _FLAG_PHASES * world_size * flag_stride * 2  # (nz_mask, sig)
 
     # Phase 1: allocate both local symmetric buffers and local epoch counter BEFORE
     # any collective rendezvous, then vote uniformly so a single-rank alloc failure
     # never strands peers inside symm_mem.rendezvous.
     ws_buf = None
     fl_buf = None
-    cta_epochs = None
+    epoch_state = None
     symm_mem = None
     local_ok = 0
     try:
@@ -160,7 +162,7 @@ def get_or_create_cp_finalize_workspace(
         ws_buf = symm_mem.empty(ws_bytes, dtype=torch.uint8, device=device)
         fl_buf = symm_mem.empty(flag_u64, dtype=torch.int64, device=device)
         fl_buf.zero_()
-        cta_epochs = torch.zeros(flag_stride, dtype=torch.int64, device=device)
+        epoch_state = torch.zeros(2, dtype=torch.int32, device=device)
         local_ok = 1
     except Exception as exc:
         logger.debug(
@@ -170,7 +172,7 @@ def get_or_create_cp_finalize_workspace(
         )
         ws_buf = None
         fl_buf = None
-        cta_epochs = None
+        epoch_state = None
         local_ok = 0
 
     vote_t.fill_(local_ok)
@@ -179,7 +181,7 @@ def get_or_create_cp_finalize_workspace(
         int(vote_t.item()) != 1
         or ws_buf is None
         or fl_buf is None
-        or cta_epochs is None
+        or epoch_state is None
     ):
         _WORKSPACES[key] = None
         return None
@@ -247,7 +249,7 @@ def get_or_create_cp_finalize_workspace(
                 fl_buf=fl_buf,
                 fl_hdl=fl_hdl,
                 peer_flag_ptrs=peer_flag_ptrs,
-                cta_epochs=cta_epochs,
+                epoch_state=epoch_state,
                 ws_bytes=ws_bytes,
                 flag_stride=flag_stride,
                 world_size=world_size,
@@ -291,6 +293,8 @@ def preinitialize_cp_finalize_workspace(
         (torch.float32, 8, True),
         (torch.float32, 8, False),
     ),
+    *,
+    reserve_for_pp: bool = False,
 ) -> bool:
     """Collectively agree on common variants, allocate symmetric workspace, and verify JIT.
 
@@ -327,7 +331,9 @@ def preinitialize_cp_finalize_workspace(
         _WORKSPACES[key] = None
         return False
 
-    ws = get_or_create_cp_finalize_workspace(group, device, allow_init=True)
+    ws = get_or_create_cp_finalize_workspace(
+        group, device, allow_init=True, reserve_for_pp=reserve_for_pp
+    )
     if ws is None:
         return False
 
@@ -390,15 +396,9 @@ def _ranges_disjoint(a: tuple[int, int], b: tuple[int, int]) -> bool:
 
 
 def _workspace_disjoint(out_range: tuple[int, int], ws: _CpFinalizeWorkspace) -> bool:
-    for buf, n in (
-        (ws.ws_buf, ws.ws_bytes),
-        (ws.fl_buf, _FLAG_PHASES * ws.world_size * ws.flag_stride),
-        (ws.cta_epochs, ws.flag_stride),
-    ):
-        if buf is not None and buf.numel() > 0:
-            buf_range = _contig_byte_range(buf, min(n, buf.numel()))
-            if not _ranges_disjoint(out_range, buf_range):
-                return False
+    for buf in (ws.ws_buf, ws.fl_buf, ws.epoch_state):
+        if not _ranges_disjoint(out_range, _contig_byte_range(buf, buf.numel())):
+            return False
     return True
 
 
@@ -410,6 +410,8 @@ def can_use_moe_finalize_cp_reduce_scatter(
     shared: Optional[torch.Tensor],
     top_k: int,
     world_size: int,
+    *,
+    local_shared: Optional[torch.Tensor] = None,
 ) -> bool:
     if (
         world_size not in _SUPPORTED_WORLD_SIZES
@@ -458,12 +460,17 @@ def can_use_moe_finalize_cp_reduce_scatter(
         or not _ranges_disjoint(out_range, weights_range)
     ):
         return False
+    if local_shared is not None:
+        if shared is not None or local_shared.shape != out.shape:
+            return False
+        shared = local_shared
     if shared is not None:
+        shared_rows = local_tokens if local_shared is not None else total_tokens
         if (
             shared.ndim != 2
             or shared.dtype != torch.bfloat16
             or shared.device != out.device
-            or shared.shape[0] < total_tokens
+            or shared.shape[0] < shared_rows
             or shared.shape[1] != hidden
             or shared.stride(1) != 1
             or shared.stride(0) < hidden
@@ -471,7 +478,7 @@ def can_use_moe_finalize_cp_reduce_scatter(
             or shared.data_ptr() % 16 != 0
         ):
             return False
-        shared_range = _tensor_byte_range(shared, total_tokens, hidden)
+        shared_range = _tensor_byte_range(shared, shared_rows, hidden)
         if not _ranges_disjoint(out_range, shared_range):
             return False
     return True
@@ -482,17 +489,9 @@ def _workspace_fits(ws: _CpFinalizeWorkspace, local_tokens: int, hidden: int) ->
     col_blocks = (num_chunks + 127) // 128
     if col_blocks <= 0 or col_blocks > ws.flag_stride:
         return False
-    max_rb = ws.flag_stride // col_blocks
-    rb = min(max_rb, local_tokens, 96)
-    if rb < 1:
-        return False
-    num_ctas = col_blocks * rb
-    bytes_per_row_1phase = (ws.world_size - 1) * num_ctas * 128 * 16
-    rows_1tile = (local_tokens + rb - 1) // rb
-    return (
-        rows_1tile * bytes_per_row_1phase <= ws.ws_bytes
-        or 2 * bytes_per_row_1phase <= ws.ws_bytes
-    )
+    row_bytes = (ws.world_size - 1) * col_blocks * 128 * 16
+    phase_bytes = (ws.ws_bytes // _FLAG_PHASES) & ~255
+    return local_tokens > 0 and row_bytes <= phase_bytes
 
 
 def moe_finalize_cp_reduce_scatter(
@@ -505,8 +504,9 @@ def moe_finalize_cp_reduce_scatter(
     workspace: _CpFinalizeWorkspace,
     *,
     round_routed: bool = False,
+    local_shared: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Fused finalize + optional shared add + equal-shard ReduceScatter into ``out``."""
+    """Add full partials before CP reduction or a local shared result after BF16 rounding."""
     total_tokens = out.shape[0] * workspace.world_size
     mod = _jit_finalize_cp_rs_module(
         expert_weights.dtype,
@@ -519,10 +519,10 @@ def moe_finalize_cp_reduce_scatter(
         gemm2_out.view(-1, gemm2_out.shape[-1]),
         expanded_idx_to_permuted_idx.view(-1)[: total_tokens * top_k],
         expert_weights.view(-1, top_k)[:total_tokens],
-        shared_output,
+        shared_output if shared_output is not None else local_shared,
         workspace.peer_ws_ptrs,
         workspace.peer_flag_ptrs,
-        workspace.cta_epochs,
+        workspace.epoch_state,
         workspace.rank,
         workspace.ws_bytes,
         workspace.flag_stride,
@@ -537,7 +537,12 @@ class CpFinalizeScatterTarget(NamedTuple):
     owned_output: bool = False
 
     def finalize(
-        self, deferred, shared: Optional[torch.Tensor], *, round_routed: bool = False
+        self,
+        deferred,
+        shared: Optional[torch.Tensor],
+        *,
+        round_routed: bool = False,
+        local_shared: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         top_k = int(deferred.top_k)
         raw_rows = deferred.gemm2_out
@@ -580,6 +585,7 @@ class CpFinalizeScatterTarget(NamedTuple):
                 shared,
                 top_k,
                 self.workspace.world_size,
+                local_shared=local_shared,
             )
             and _workspace_disjoint(
                 _tensor_byte_range(
@@ -637,6 +643,7 @@ class CpFinalizeScatterTarget(NamedTuple):
             top_k,
             self.workspace,
             round_routed=round_routed,
+            local_shared=local_shared,
         )
 
 

@@ -85,13 +85,14 @@ from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe import post_experts_output_is_complete
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.utils import (
+    MoeRunnerBackend,
     get_moe_a2a_backend,
     get_moe_runner_backend,
     get_num_fused_shared_experts,
     is_moe_input_scattered_across_dp_ranks,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
-from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
+from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod, Fp8MoEMethod
 from sglang.srt.layers.quantization.fp8_utils import (
     cutlass_fp8_supported,
     use_triton_w8a8_fp8_kernel,
@@ -1634,9 +1635,9 @@ class Glm5NextDecoderLayer(nn.Module):
                 input_scale=hidden_states.scale,
             )
             if target is not None:
-                routed = target.finalize(deferred, None)
+                routed = target.finalize(deferred, None, local_shared=shared)
                 if routed is target.output:
-                    return ffn_exit.finish(routed.add_(shared))
+                    return ffn_exit.finish(routed)
             else:
                 routed = finalize_flashinfer_trtllm_deferred_output(deferred, None)
         else:
@@ -2151,6 +2152,7 @@ class Glm5NextForConditionalGeneration(nn.Module):
                 get_parallel().attn_cp_group,
                 torch.device("cuda", torch.cuda.current_device()),
                 variants=cp_variants,
+                reserve_for_pp=get_parallel().pp_size > 1,
             )
         if mxfp8_input_norm_layers or mxfp8_post_norm_layers:
             for mode in (RMSNormMode.PLAIN, RMSNormMode.FUSED_ADD):
@@ -2489,8 +2491,15 @@ class Glm5NextForConditionalGeneration(nn.Module):
             router_logits = module.gate(hidden_states)
             topk_output = module.topk(hidden_states, router_logits)
             experts(hidden_states, topk_output)
+            # Deferred TRT-LLM uses a separate (num_tokens, 0) output tuning key.
+            cp_block_mxfp8 = module.cp_local_shared or (
+                get_parallel().attn_cp_size > 1
+                and experts.runner_backend == MoeRunnerBackend.FLASHINFER_TRTLLM
+                and isinstance(experts.quant_method, Fp8MoEMethod)
+                and experts.quant_method.block_fp8_as_mxfp8
+            )
             max_defer = module._effective_deferred_finalize_max_tokens(
-                cp_block_mxfp8=module.cp_local_shared
+                cp_block_mxfp8=cp_block_mxfp8
             )
             supports_defer = (
                 experts.supports_deferred_finalize

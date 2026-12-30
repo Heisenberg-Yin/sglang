@@ -95,16 +95,19 @@ def _gpu_worker(rank: int, world: int, port: int) -> None:
         # 1. Exact canonical FP32 parity across varied T, weight dtypes, shared/no-shared,
         #    strided gemm2_out, and -1 skipped indices.
         cases = [
+            (world, 1032, 1, torch.float32, False, 0),
+            (world * 9, 1032, 32, torch.float32, False, 0),
             (128, 6144, 8, torch.float32, True, 0),
             (384, 6144, 8, torch.bfloat16, True, 64),
             (1024, 6144, 8, torch.float32, False, 0),
             (4096, 6144, 8, torch.float32, True, 32),
+            (16384, 6144, 8, torch.bfloat16, False, 0),
             (96, 256, 4, torch.float32, True, 0),
         ]
         for T, H, K, w_dtype, has_shared, pad_cols in cases:
             T_local = T // world
             gen = torch.Generator(device=device).manual_seed(1234 + rank + T + K)
-            num_perm = T * K
+            num_perm = T * K if has_shared else T
             gemm2_out = (
                 torch.randn(
                     (num_perm, H + pad_cols),
@@ -115,10 +118,15 @@ def _gpu_worker(rank: int, world: int, port: int) -> None:
                 * 0.25
             )
             perm_idx = torch.randperm(
-                num_perm, dtype=torch.int32, device=device, generator=gen
+                T * K, dtype=torch.int32, device=device, generator=gen
             )
-            skip = torch.rand(num_perm, device=device, generator=gen) < 0.15
-            perm_idx = torch.where(skip, torch.full_like(perm_idx, -1), perm_idx)
+            if has_shared:
+                perm_idx[torch.rand(T * K, device=device, generator=gen) < 0.15] = -1
+            else:
+                perm_idx[perm_idx >= num_perm] = -1
+            if K == 32:
+                perm_idx.view(T, K)[:, -1] = 0
+            perm_idx.view(T, K)[::T_local] = -1
             weights = torch.rand(
                 (T, K), dtype=torch.float32, device=device, generator=gen
             )
@@ -142,11 +150,22 @@ def _gpu_worker(rank: int, world: int, port: int) -> None:
             )
             torch.cuda.synchronize(device)
             dist.barrier(group=group)
-            assert torch.equal(out, ref), (
+            assert torch.equal(out.view(torch.int16), ref.view(torch.int16)), (
                 f"rank={rank} parity mismatch on T={T} H={H} K={K} dtype={w_dtype} "
                 f"shared={has_shared} pad={pad_cols}: "
                 f"max_diff={(out.float() - ref.float()).abs().max().item()}"
             )
+
+            if not has_shared:
+                local = torch.randn(
+                    out.shape, dtype=out.dtype, device=device, generator=gen
+                )
+                moe_finalize_cp_reduce_scatter(
+                    out, gemm2_out, perm_idx, weights, None, K, ws, local_shared=local
+                )
+                assert torch.equal(
+                    out.view(torch.int16), (ref + local).view(torch.int16)
+                )
 
         # 2. Native BF16 rounding before the shared add under graph replay.
         T, H, K = 1024, 6144, 8
@@ -164,47 +183,66 @@ def _gpu_worker(rank: int, world: int, port: int) -> None:
             torch.randn((T, H), dtype=torch.bfloat16, device=device, generator=gen)
             * 0.25
         )
+        perm_idx[perm_idx >= T] = -1
+        perm_idx.view(T, K)[::T_local] = -1
         cg_inputs = (gemm2_out, perm_idx, weights, shared, K)
         cg_out = torch.empty((T_local, H), dtype=torch.bfloat16, device=device)
+        routed_inputs = (gemm2_out, perm_idx, weights, None, K)
+        local_shared = shared.chunk(world)[rank]
+        local_out = torch.empty_like(cg_out)
+
+        def run_pair():
+            moe_finalize_cp_reduce_scatter(cg_out, *cg_inputs, ws, round_routed=True)
+            moe_finalize_cp_reduce_scatter(
+                local_out, *routed_inputs, ws, local_shared=local_shared
+            )
 
         s = torch.cuda.Stream(device=device)
         s.wait_stream(torch.cuda.current_stream(device))
         with torch.cuda.stream(s):
-            moe_finalize_cp_reduce_scatter(cg_out, *cg_inputs, ws, round_routed=True)
+            run_pair()
         torch.cuda.current_stream(device).wait_stream(s)
         torch.cuda.synchronize(device)
         dist.barrier(group=group)
 
         g = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g):
-            moe_finalize_cp_reduce_scatter(cg_out, *cg_inputs, ws, round_routed=True)
+            run_pair()
         for step in range(6):
             # Mutate input payloads between graph replays to verify fresh peer reads.
             torch.manual_seed(500 + step * 31 + rank)
             gemm2_out.normal_()
             weights.uniform_(0.1, 1.0)
             shared.normal_()
+            # Cluster experts by rank. Replay both empty and previously skipped rows.
+            rows = torch.arange(T, device=device)
+            active = ((rows // 7 + step) % world == rank) & (step != 0)
+            perm_idx.view(T, K).copy_(torch.where(active, rows, -1)[:, None])
             cg_ref = _canonical_fp32_reference(
                 rank, world, *cg_inputs, group, round_routed=True
             )
-            cg_out.zero_()
+            local_ref = (
+                _canonical_fp32_reference(rank, world, *routed_inputs, group)
+                + local_shared
+            )
+            cg_out.fill_(float("nan"))
+            local_out.fill_(float("nan"))
             g.replay()
             torch.cuda.synchronize(device)
-            assert torch.equal(cg_out, cg_ref), (
+            assert torch.equal(cg_out.view(torch.int16), cg_ref.view(torch.int16)), (
                 f"rank={rank} step={step}: CG replay mismatch"
             )
+            assert torch.equal(
+                local_out.view(torch.int16), local_ref.view(torch.int16)
+            ), f"rank={rank} step={step}: local shared CG replay mismatch"
 
-        # Multi-tile alternating test: shrink ws_bytes to 20 MiB so 2-phase tiling
-        # fits (world=8, H=6144 -> 15.75 MiB per 2-phase row) while local_tokens=256/384
-        # require 3/4 tiles, then launch alternating single-tile and multi-tile calls
-        # back-to-back on GPU without intervening host barriers.
-        compact_ws = ws._replace(ws_bytes=20 * 1024 * 1024)
+        # Alternate single and multiple tiles without intervening host barriers.
+        # Force two row blocks, 64 rows per mask and a different grid on one-row calls.
+        compact_ws = ws._replace(ws_bytes=2 * 128 * (world - 1) * H * 2, flag_stride=12)
         mt_cases = []
         mt_outs = []
-        for step, t_total in enumerate(
-            (world * 64, world * 384, world * 256, world * 64, world * 384)
-        ):
-            t_local = t_total // world
+        for step, t_local in enumerate((1, 257, 128, 1, 129, 65, 384)):
+            t_total = t_local * world
             gen_mt = torch.Generator(device=device).manual_seed(900 + step * 17 + rank)
             g2 = (
                 torch.randn(
@@ -222,24 +260,33 @@ def _gpu_worker(rank: int, world: int, port: int) -> None:
                 (t_total, K), dtype=torch.float32, device=device, generator=gen_mt
             )
             wt = wt / wt.sum(dim=-1, keepdim=True)
-            sh = (
-                torch.randn(
+            sh = None
+            if step in (1, 3):
+                sh = torch.randn(
                     (t_total, H), dtype=torch.bfloat16, device=device, generator=gen_mt
                 )
-                * 0.25
+            else:
+                pi.view(t_total, K)[
+                    (torch.arange(t_total, device=device) // 16) % world != rank
+                ] = -1
+            out_mt = torch.full(
+                (t_local, H), float("nan"), dtype=torch.bfloat16, device=device
             )
-            out_mt = torch.empty((t_local, H), dtype=torch.bfloat16, device=device)
             mt_cases.append((t_total, g2, pi, wt, sh))
             mt_outs.append(out_mt)
+        dist.barrier(group=group)
+        ws.epoch_state[0].fill_(-2)
         for (_, g2, pi, wt, sh), out_mt in zip(mt_cases, mt_outs):
             moe_finalize_cp_reduce_scatter(out_mt, g2, pi, wt, sh, K, compact_ws)
         torch.cuda.synchronize(device)
         dist.barrier(group=group)
+        assert ws.epoch_state.tolist() == [10, 0]  # -2 + 1 + 3 + 1 + 1 + 2 + 1 + 3
+        assert not ws.fl_buf[1::2].any()
         for step, ((t_total, g2, pi, wt, sh), out_mt) in enumerate(
             zip(mt_cases, mt_outs)
         ):
             ref_mt = _canonical_fp32_reference(rank, world, g2, pi, wt, sh, K, group)
-            assert torch.equal(out_mt, ref_mt), (
+            assert torch.equal(out_mt.view(torch.int16), ref_mt.view(torch.int16)), (
                 f"rank={rank} multi-tile step={step} T={t_total} mismatch"
             )
         dist.barrier(group=group)
@@ -249,6 +296,40 @@ def _gpu_worker(rank: int, world: int, port: int) -> None:
 
 
 class TestMoeFinalizeCpReduceScatter(unittest.TestCase):
+    def test_sparse_fma_order_and_zero_sign(self):
+        # Dyadic operands make each product exact. Cancellation exposes any
+        # reordering, including an accidental reversal of the ballot traversal.
+        x = torch.tensor([2**24, 1.0, -(2**24), -0.0, 3.0, 0.5, -4.0, 0.25])
+        for mask in range(256):
+            valid = torch.tensor([bool(mask & (1 << k)) for k in range(8)])
+            rows = torch.where(valid, torch.arange(8), -1)
+            dense = torch.zeros(())
+            for row in rows.tolist():
+                dense += x[row] if row != -1 else -0.0
+            bits = sum(1 << k for k, row in enumerate(rows.tolist()) if row != -1)
+            sparse = torch.zeros(())
+            while bits:
+                sparse += x[(bits & -bits).bit_length() - 1]
+                bits &= bits - 1
+            self.assertEqual(sparse.view(torch.int32), dense.view(torch.int32))
+        self.assertFalse(torch.signbit(torch.tensor(0.0) + -0.0))
+        self.assertTrue(torch.signbit(torch.tensor(-0.0) + -0.0))
+
+    def test_local_shared_rounds_after_rank_sum(self):
+        for world in (4, 8):
+            partials = torch.zeros((world, 2), dtype=torch.bfloat16)
+            partials[0] = torch.tensor([1.0, 65536.0])
+            partials[1] = torch.tensor([2**-8, -65536.0])
+            local = torch.tensor([-1.0, 1.0], dtype=torch.bfloat16)
+            acc = torch.zeros(2)
+            for partial in partials:
+                acc += partial.float()
+            result = acc.bfloat16() + local
+            self.assertEqual(result.tolist(), [0.0, 1.0])
+            self.assertFalse(torch.equal(result, (acc + local).bfloat16()))
+            partials[0] += local
+            self.assertFalse(torch.equal(result, partials.float().sum(0).bfloat16()))
+
     def test_cpu_tensors_rejected(self):
         out = torch.empty((16, 6144), dtype=torch.bfloat16)
         gemm2 = torch.empty((128 * 8, 6144), dtype=torch.bfloat16)
@@ -268,7 +349,7 @@ class TestMoeFinalizeCpReduceScatter(unittest.TestCase):
             fl_buf=torch.empty(0, dtype=torch.int64),
             fl_hdl=None,
             peer_flag_ptrs=torch.zeros(8, dtype=torch.int64),
-            cta_epochs=torch.empty(0, dtype=torch.int64),
+            epoch_state=torch.zeros(2, dtype=torch.int32),
             ws_bytes=352 * 1024 * 1024,
             flag_stride=592,
             world_size=8,
@@ -276,11 +357,64 @@ class TestMoeFinalizeCpReduceScatter(unittest.TestCase):
             device=torch.device("cpu"),
             verified_variants=frozenset({(torch.float32, 8, True)}),
         )
-        self.assertTrue(_workspace_fits(dummy_ws, 4096, 6144))
-        self.assertTrue(_workspace_fits(dummy_ws, 16, 6144))
-        self.assertTrue(_workspace_fits(dummy_ws, 8192, 6144))
-        tiny_ws = dummy_ws._replace(ws_bytes=1024)
-        self.assertFalse(_workspace_fits(tiny_ws, 4096, 6144))
+        for world in (2, 4, 8):
+            # The partial column block at H=6152 also needs a full CTA slot.
+            for hidden, blocks in ((6144, 6), (6152, 7)):
+                needed = 2 * (world - 1) * blocks * 128 * 16
+                ws = dummy_ws._replace(world_size=world, ws_bytes=needed)
+                for rows in (1, 16384 // world, 32768):
+                    self.assertTrue(_workspace_fits(ws, rows, hidden))
+                    self.assertFalse(
+                        _workspace_fits(ws._replace(ws_bytes=needed - 1), rows, hidden)
+                    )
+                    self.assertFalse(
+                        _workspace_fits(
+                            ws._replace(flag_stride=blocks - 1), rows, hidden
+                        )
+                    )
+                    self.assertTrue(
+                        _workspace_fits(ws._replace(ws_bytes=176 << 20), rows, hidden)
+                    )
+                self.assertFalse(_workspace_fits(ws, 0, hidden))
+
+    def test_cp_block_mxfp8_deferred_autotune(self):
+        from sglang.srt.models import glm5_next as glm
+
+        moe = mock.Mock(spec=glm.Glm5NextMoE)
+        moe.gate = mock.Mock(weight=torch.empty(1, 8))
+        moe.topk = mock.Mock()
+        moe.shared_experts = object()
+        moe.num_fused_shared_experts = 0
+        moe.cp_local_shared = moe._shared_expert_tp1 = False
+        moe._deferred_finalize_max_tokens = 192
+        moe._effective_deferred_finalize_max_tokens = (
+            glm.Glm5NextMoE._effective_deferred_finalize_max_tokens.__get__(moe)
+        )
+        experts = moe.experts = mock.Mock()
+        experts.w13_weight = experts.w2_weight = torch.empty(1)
+        experts.runner_backend = glm.MoeRunnerBackend.FLASHINFER_TRTLLM
+        experts.quant_method = mock.Mock(spec=glm.Fp8MoEMethod)
+        model = SimpleNamespace(model=SimpleNamespace(modules=lambda: [moe]))
+        tuned = []
+        experts.forward_deferred_finalize.side_effect = lambda x, topk: tuned.append(
+            x.shape[0]
+        )
+        with mock.patch.object(glm, "get_parallel") as parallel:
+            for cp, converted, explicit in (
+                (1, True, False),
+                (4, False, False),
+                (8, True, True),
+                (4, True, False),
+            ):
+                parallel.return_value.attn_cp_size = cp
+                experts.quant_method.block_fp8_as_mxfp8 = converted
+                moe._deferred_finalize_max_tokens_explicit = explicit
+                glm.Glm5NextForConditionalGeneration.autotune_prefill_kernels(
+                    model, 16384, dtype=torch.bfloat16
+                )
+                self.assertEqual(
+                    tuned, [16384] if cp > 1 and converted and not explicit else []
+                )
 
     def test_non_sm100_rejected(self):
         with mock.patch(
@@ -301,7 +435,7 @@ class TestMoeFinalizeCpReduceScatter(unittest.TestCase):
             fl_buf=torch.empty(0, dtype=torch.int64),
             fl_hdl=None,
             peer_flag_ptrs=torch.zeros(8, dtype=torch.int64),
-            cta_epochs=torch.empty(0, dtype=torch.int64),
+            epoch_state=torch.zeros(2, dtype=torch.int32),
             ws_bytes=352 * 1024 * 1024,
             flag_stride=592,
             world_size=8,
@@ -324,7 +458,12 @@ class TestMoeFinalizeCpReduceScatter(unittest.TestCase):
             return_value=sentinel,
         ) as fallback:
             res = target.finalize(deferred, shared)
-        fallback.assert_called_once_with(deferred, shared)
+            fallback.assert_called_once_with(deferred, shared)
+            # The caller still owes a scatter and a local add on rejection.
+            self.assertIs(
+                target.finalize(deferred, None, local_shared=shared[:16]), sentinel
+            )
+            fallback.assert_called_with(deferred, None)
         self.assertIs(res, sentinel)
         self.assertIsNot(res, target.output)
 
@@ -505,6 +644,7 @@ class TestMoeFinalizeCpReduceScatter(unittest.TestCase):
             )
             self.assertIsNone(ws)
             # Vote happened (meta + local_ok=0), and rendezvous was NEVER entered.
+            self.assertEqual(all_reduce_calls[0][1], 148 * 8)
             self.assertEqual(len(all_reduce_calls), 2)
             self.assertEqual(all_reduce_calls[1], [0])
             self.assertEqual(rendezvous_calls, [])
@@ -568,9 +708,10 @@ class TestMoeFinalizeCpReduceScatter(unittest.TestCase):
                 mock.patch.object(dist, "_symmetric_memory", _FakeSymmMem, create=True),
             ):
                 ws = get_or_create_cp_finalize_workspace(
-                    grp, torch.device("cpu"), allow_init=True
+                    grp, torch.device("cpu"), allow_init=True, reserve_for_pp=True
                 )
                 self.assertIsNone(ws)
+                self.assertEqual(all_reduce_calls[0][1], 148 * 4)
                 self.assertEqual(len(rendezvous_calls), fail_call)
                 # Calls: meta MIN, alloc MIN, then one MIN per completed/failed rendezvous.
                 self.assertEqual(len(all_reduce_calls), 2 + fail_call)
@@ -592,7 +733,7 @@ class TestMoeFinalizeCpReduceScatter(unittest.TestCase):
             fl_buf=torch.empty(0, dtype=torch.int64),
             fl_hdl=None,
             peer_flag_ptrs=torch.zeros(8, dtype=torch.int64),
-            cta_epochs=torch.empty(0, dtype=torch.int64),
+            epoch_state=torch.zeros(2, dtype=torch.int32),
             ws_bytes=352 * 1024 * 1024,
             flag_stride=512,
             world_size=8,
@@ -716,7 +857,7 @@ class TestMoeFinalizeCpReduceScatter(unittest.TestCase):
             fl_buf=torch.empty(0, dtype=torch.int64),
             fl_hdl=None,
             peer_flag_ptrs=torch.zeros(2, dtype=torch.int64),
-            cta_epochs=torch.empty(0, dtype=torch.int64),
+            epoch_state=torch.zeros(2, dtype=torch.int32),
             ws_bytes=352 * 1024 * 1024,
             flag_stride=512,
             world_size=2,
@@ -771,7 +912,7 @@ class TestMoeFinalizeCpReduceScatter(unittest.TestCase):
             fl_buf=torch.empty(0, dtype=torch.int64),
             fl_hdl=None,
             peer_flag_ptrs=torch.zeros(8, dtype=torch.int64),
-            cta_epochs=torch.empty(0, dtype=torch.int64),
+            epoch_state=torch.zeros(2, dtype=torch.int32),
             ws_bytes=352 * 1024 * 1024,
             flag_stride=592,
             world_size=8,
@@ -787,11 +928,7 @@ class TestMoeFinalizeCpReduceScatter(unittest.TestCase):
         with (
             mock.patch.object(torch.Tensor, "is_cuda", new=True),
             mock.patch.object(mod, "is_cuda_sm", return_value=True),
-            mock.patch.object(
-                mod,
-                "moe_finalize_cp_reduce_scatter",
-                side_effect=lambda out, *a, **kw: out,
-            ) as fused,
+            mock.patch.object(mod, "_jit_finalize_cp_rs_module") as jit,
         ):
             for g2 in (gemm2_padded, gemm2_contig):
                 out = torch.empty((1, 6144), dtype=torch.bfloat16)
@@ -805,7 +942,20 @@ class TestMoeFinalizeCpReduceScatter(unittest.TestCase):
                     top_k=8,
                 )
                 self.assertIs(target.finalize(deferred, sh), out)
-            self.assertEqual(fused.call_count, 2)
+            self.assertEqual(jit.return_value.run.call_count, 2)
+            jit.assert_called_with(torch.float32, 8, 8, True)
+            ws = ws._replace(verified_variants=frozenset({(torch.float32, 8, False)}))
+            target = target._replace(workspace=ws)
+            local = sh[:1]
+            self.assertIs(target.finalize(deferred, None, local_shared=local), out)
+            jit.assert_called_with(torch.float32, 8, 8, False)
+            self.assertIs(jit.return_value.run.call_args.args[4], local)
+            for invalid in (sh, out, local.float()):
+                self.assertFalse(
+                    can_use_moe_finalize_cp_reduce_scatter(
+                        out, g2, idx, wt, None, 8, 8, local_shared=invalid
+                    )
+                )
 
     @unittest.skipUnless(
         torch.cuda.is_available()
@@ -814,7 +964,8 @@ class TestMoeFinalizeCpReduceScatter(unittest.TestCase):
         "Requires >=2 SM100/SM103 CUDA GPUs",
     )
     def test_multigpu_parity_and_cuda_graph(self):
-        world = 8 if torch.cuda.device_count() >= 8 else 2
+        devices = torch.cuda.device_count()
+        world = max(w for w in (2, 4, 8) if w <= devices)
         port = _find_free_port()
         mp.spawn(_gpu_worker, args=(world, port), nprocs=world, join=True)
 
